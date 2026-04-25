@@ -6,9 +6,12 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/shankha-sinha/go-rate-limiter/internal/api"
+	"github.com/shankha-sinha/go-rate-limiter/internal/config"
 )
 
 func main() {
+
+	cfg := config.Load()
 
 	r := chi.NewRouter()
 
@@ -18,6 +21,6 @@ func main() {
 	// Define your routes. For now, just a health check endpoint.
 	r.Get("/health", h.Health)
 
-	log.Println("Server starting on :8080")
-	log.Fatal(http.ListenAndServe(":8080", r))
+	log.Printf("Server starting on :%s", cfg.Port)
+	log.Fatal(http.ListenAndServe(":"+cfg.Port, r))
 }
