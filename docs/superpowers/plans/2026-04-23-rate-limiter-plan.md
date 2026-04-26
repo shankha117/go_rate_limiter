@@ -659,118 +659,20 @@ git commit -m "feat: add rate limiter interface"
 
 ---
 
-## Task 8: Sliding Window Algorithm
+## Task 8: Token Bucket Algorithm *(E2E first)*
 
-**Go concept:** A **Lua script** in Redis runs atomically — Redis executes the whole script as a single operation, so no two requests can interfere mid-script. `redis.NewScript()` compiles the script once; `script.Run()` executes it. `KEYS` and `ARGV` are the Redis-conventional names for script arguments.
+> **Why token bucket first?** It uses a simple Redis hash (2 fields), making it easier to wire end-to-end before adding the sliding window. Once the full flow works with token bucket, sliding window drops in with zero handler changes.
+
+**Go concept:** A **Lua script** in Redis runs atomically — Redis executes the whole script as a single uninterruptible operation. `redis.NewScript()` compiles it once; `script.Run()` executes it. `KEYS` and `ARGV` are the Redis-conventional names for script arguments. A Redis **hash** stores multiple fields under one key (`HMGET`/`HMSET`).
 
 **Files:**
-- Create: `internal/algorithms/sliding_window.go`
-- Create: `internal/algorithms/sliding_window_test.go`
+- Create: `internal/algorithms/helpers_test.go`
+- Create: `internal/algorithms/token_bucket.go`
+- Create: `internal/algorithms/token_bucket_test.go`
 
-- [ ] **Step 1: Create the sliding window file**
+- [ ] **Step 1: Create the shared test helper**
 
-Create `internal/algorithms/sliding_window.go`:
-
-```go
-package algorithms
-
-import (
-	"context"
-	"fmt"
-	"time"
-
-	"github.com/redis/go-redis/v9"
-)
-
-// slidingWindowLua runs atomically in Redis.
-// It removes old entries, counts current ones, and adds a new entry if allowed.
-const slidingWindowLua = `
-local key = KEYS[1]
-local now = tonumber(ARGV[1])
-local window_ms = tonumber(ARGV[2])
-local limit = tonumber(ARGV[3])
-local member = ARGV[4]
-
-redis.call('ZREMRANGEBYSCORE', key, 0, now - window_ms)
-local count = redis.call('ZCARD', key)
-
-if count < limit then
-    redis.call('ZADD', key, now, member)
-    redis.call('PEXPIRE', key, window_ms)
-    return {1, limit - count - 1}
-else
-    return {0, 0}
-end
-`
-
-type SlidingWindow struct {
-	client *redis.Client
-	config AlgoConfig
-	script *redis.Script
-}
-
-func NewSlidingWindow(client *redis.Client, cfg AlgoConfig) *SlidingWindow {
-	return &SlidingWindow{
-		client: client,
-		config: cfg,
-		script: redis.NewScript(slidingWindowLua),
-	}
-}
-
-func (sw *SlidingWindow) Allow(ctx context.Context, clientID string) (Result, error) {
-	key := fmt.Sprintf("rate:sw:%s", clientID)
-	now := time.Now().UnixMilli()
-	windowMS := sw.config.WindowSecs * 1000
-	member := fmt.Sprintf("%d", time.Now().UnixNano())
-
-	res, err := sw.script.Run(ctx, sw.client, []string{key},
-		now, windowMS, sw.config.Limit, member,
-	).Slice()
-
-	if err != nil {
-		// fail open: if Redis is down, allow the request
-		return Result{Allowed: true}, err
-	}
-
-	allowed := res[0].(int64) == 1
-	remaining := res[1].(int64)
-	retryAfter := int64(0)
-	if !allowed {
-		retryAfter = sw.config.WindowSecs
-	}
-
-	return Result{Allowed: allowed, Remaining: remaining, RetryAfter: retryAfter}, nil
-}
-
-func (sw *SlidingWindow) Reset(ctx context.Context, clientID string) error {
-	key := fmt.Sprintf("rate:sw:%s", clientID)
-	return sw.client.Del(ctx, key).Err()
-}
-
-func (sw *SlidingWindow) Status(ctx context.Context, clientID string) (Result, error) {
-	key := fmt.Sprintf("rate:sw:%s", clientID)
-	now := time.Now().UnixMilli()
-	windowMS := sw.config.WindowSecs * 1000
-
-	sw.client.ZRemRangeByScore(ctx, key, "0", fmt.Sprintf("%d", now-windowMS))
-
-	count, err := sw.client.ZCard(ctx, key).Result()
-	if err != nil {
-		return Result{}, err
-	}
-
-	remaining := sw.config.Limit - count
-	if remaining < 0 {
-		remaining = 0
-	}
-
-	return Result{Allowed: remaining > 0, Remaining: remaining}, nil
-}
-```
-
-- [ ] **Step 2: Create the test file**
-
-Create `internal/algorithms/sliding_window_test.go`:
+Create `internal/algorithms/helpers_test.go`:
 
 ```go
 package algorithms
@@ -782,6 +684,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// newTestRedis returns a Redis client for tests. Skips the test if Redis is unavailable.
 func newTestRedis(t *testing.T) *redis.Client {
 	t.Helper()
 	client := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
@@ -790,99 +693,9 @@ func newTestRedis(t *testing.T) *redis.Client {
 	}
 	return client
 }
-
-func TestSlidingWindowAllow(t *testing.T) {
-	client := newTestRedis(t)
-	ctx := context.Background()
-
-	cfg := AlgoConfig{Limit: 3, WindowSecs: 60}
-	sw := NewSlidingWindow(client, cfg)
-
-	clientID := "test-sw-allow"
-	client.Del(ctx, "rate:sw:"+clientID)
-
-	for i := 0; i < 3; i++ {
-		result, err := sw.Allow(ctx, clientID)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if !result.Allowed {
-			t.Fatalf("request %d should be allowed", i+1)
-		}
-	}
-
-	result, err := sw.Allow(ctx, clientID)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if result.Allowed {
-		t.Fatal("4th request should be denied")
-	}
-
-	client.Del(ctx, "rate:sw:"+clientID)
-}
-
-func TestSlidingWindowReset(t *testing.T) {
-	client := newTestRedis(t)
-	ctx := context.Background()
-
-	cfg := AlgoConfig{Limit: 1, WindowSecs: 60}
-	sw := NewSlidingWindow(client, cfg)
-
-	clientID := "test-sw-reset"
-	client.Del(ctx, "rate:sw:"+clientID)
-
-	sw.Allow(ctx, clientID)
-	sw.Allow(ctx, clientID) // this one should be denied
-
-	sw.Reset(ctx, clientID) // now reset
-
-	result, err := sw.Allow(ctx, clientID)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !result.Allowed {
-		t.Fatal("request after reset should be allowed")
-	}
-
-	client.Del(ctx, "rate:sw:"+clientID)
-}
 ```
 
-- [ ] **Step 3: Run the tests (Redis must be running)**
-
-```bash
-go test ./internal/algorithms/... -run TestSlidingWindow -v
-```
-
-Expected output:
-```
-=== RUN   TestSlidingWindowAllow
---- PASS: TestSlidingWindowAllow
-=== RUN   TestSlidingWindowReset
---- PASS: TestSlidingWindowReset
-PASS
-ok  	github.com/shankha-sinha/go-rate-limiter/internal/algorithms
-```
-
-- [ ] **Step 4: Commit**
-
-```bash
-git add internal/algorithms/sliding_window.go internal/algorithms/sliding_window_test.go
-git commit -m "feat: implement sliding window algorithm with Lua"
-```
-
----
-
-## Task 9: Token Bucket Algorithm
-
-**Go concept:** Same pattern as sliding window — Lua + Redis — but the data structure is different. A Redis **hash** stores multiple fields under one key (like a mini-struct in Redis). `HMGET` gets multiple fields at once, `HMSET` sets them atomically in the Lua script.
-
-**Files:**
-- Create: `internal/algorithms/token_bucket.go`
-- Create: `internal/algorithms/token_bucket_test.go`
-
-- [ ] **Step 1: Create the token bucket file**
+- [ ] **Step 2: Create the token bucket file**
 
 Create `internal/algorithms/token_bucket.go`:
 
@@ -994,7 +807,7 @@ func (tb *TokenBucket) Status(ctx context.Context, clientID string) (Result, err
 }
 ```
 
-- [ ] **Step 2: Create the test file**
+- [ ] **Step 3: Create the test file**
 
 Create `internal/algorithms/token_bucket_test.go`:
 
@@ -1063,7 +876,7 @@ func TestTokenBucketReset(t *testing.T) {
 }
 ```
 
-- [ ] **Step 3: Run the tests**
+- [ ] **Step 4: Run the tests (Redis must be running)**
 
 ```bash
 go test ./internal/algorithms/... -run TestTokenBucket -v
@@ -1079,19 +892,205 @@ PASS
 ok  	github.com/shankha-sinha/go-rate-limiter/internal/algorithms
 ```
 
-- [ ] **Step 4: Run all algorithm tests together**
+- [ ] **Step 5: Commit**
+
+```bash
+git add internal/algorithms/helpers_test.go internal/algorithms/token_bucket.go internal/algorithms/token_bucket_test.go
+git commit -m "feat: implement token bucket algorithm with Lua"
+```
+
+---
+
+## Task 9: Sliding Window Algorithm *(after E2E is working)*
+
+**Go concept:** Same Lua + Redis pattern as token bucket, but uses a Redis **sorted set** instead of a hash. A sorted set stores members with a numeric score — here the score is the request timestamp, which lets you efficiently remove entries older than the window with a single Redis command.
+
+**Files:**
+- Create: `internal/algorithms/sliding_window.go`
+- Create: `internal/algorithms/sliding_window_test.go`
+
+- [ ] **Step 1: Create the sliding window file**
+
+Create `internal/algorithms/sliding_window.go`:
+
+```go
+package algorithms
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+// slidingWindowLua removes old entries, counts current ones, and adds a new entry if allowed.
+const slidingWindowLua = `
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local member = ARGV[4]
+
+redis.call('ZREMRANGEBYSCORE', key, 0, now - window_ms)
+local count = redis.call('ZCARD', key)
+
+if count < limit then
+    redis.call('ZADD', key, now, member)
+    redis.call('PEXPIRE', key, window_ms)
+    return {1, limit - count - 1}
+else
+    return {0, 0}
+end
+`
+
+type SlidingWindow struct {
+	client *redis.Client
+	config AlgoConfig
+	script *redis.Script
+}
+
+func NewSlidingWindow(client *redis.Client, cfg AlgoConfig) *SlidingWindow {
+	return &SlidingWindow{
+		client: client,
+		config: cfg,
+		script: redis.NewScript(slidingWindowLua),
+	}
+}
+
+func (sw *SlidingWindow) Allow(ctx context.Context, clientID string) (Result, error) {
+	key := fmt.Sprintf("rate:sw:%s", clientID)
+	now := time.Now().UnixMilli()
+	windowMS := sw.config.WindowSecs * 1000
+	member := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	res, err := sw.script.Run(ctx, sw.client, []string{key},
+		now, windowMS, sw.config.Limit, member,
+	).Slice()
+
+	if err != nil {
+		return Result{Allowed: true}, err
+	}
+
+	allowed := res[0].(int64) == 1
+	remaining := res[1].(int64)
+	retryAfter := int64(0)
+	if !allowed {
+		retryAfter = sw.config.WindowSecs
+	}
+
+	return Result{Allowed: allowed, Remaining: remaining, RetryAfter: retryAfter}, nil
+}
+
+func (sw *SlidingWindow) Reset(ctx context.Context, clientID string) error {
+	key := fmt.Sprintf("rate:sw:%s", clientID)
+	return sw.client.Del(ctx, key).Err()
+}
+
+func (sw *SlidingWindow) Status(ctx context.Context, clientID string) (Result, error) {
+	key := fmt.Sprintf("rate:sw:%s", clientID)
+	now := time.Now().UnixMilli()
+	windowMS := sw.config.WindowSecs * 1000
+
+	sw.client.ZRemRangeByScore(ctx, key, "0", fmt.Sprintf("%d", now-windowMS))
+
+	count, err := sw.client.ZCard(ctx, key).Result()
+	if err != nil {
+		return Result{}, err
+	}
+
+	remaining := sw.config.Limit - count
+	if remaining < 0 {
+		remaining = 0
+	}
+
+	return Result{Allowed: remaining > 0, Remaining: remaining}, nil
+}
+```
+
+- [ ] **Step 2: Create the test file**
+
+Create `internal/algorithms/sliding_window_test.go`:
+
+```go
+package algorithms
+
+import (
+	"context"
+	"testing"
+)
+
+func TestSlidingWindowAllow(t *testing.T) {
+	client := newTestRedis(t)
+	ctx := context.Background()
+
+	cfg := AlgoConfig{Limit: 3, WindowSecs: 60}
+	sw := NewSlidingWindow(client, cfg)
+
+	clientID := "test-sw-allow"
+	client.Del(ctx, "rate:sw:"+clientID)
+
+	for i := 0; i < 3; i++ {
+		result, err := sw.Allow(ctx, clientID)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !result.Allowed {
+			t.Fatalf("request %d should be allowed", i+1)
+		}
+	}
+
+	result, err := sw.Allow(ctx, clientID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Allowed {
+		t.Fatal("4th request should be denied")
+	}
+
+	client.Del(ctx, "rate:sw:"+clientID)
+}
+
+func TestSlidingWindowReset(t *testing.T) {
+	client := newTestRedis(t)
+	ctx := context.Background()
+
+	cfg := AlgoConfig{Limit: 1, WindowSecs: 60}
+	sw := NewSlidingWindow(client, cfg)
+
+	clientID := "test-sw-reset"
+	client.Del(ctx, "rate:sw:"+clientID)
+
+	sw.Allow(ctx, clientID)
+	sw.Allow(ctx, clientID)
+
+	sw.Reset(ctx, clientID)
+
+	result, err := sw.Allow(ctx, clientID)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !result.Allowed {
+		t.Fatal("request after reset should be allowed")
+	}
+
+	client.Del(ctx, "rate:sw:"+clientID)
+}
+```
+
+- [ ] **Step 3: Run all algorithm tests**
 
 ```bash
 go test ./internal/algorithms/... -v
 ```
 
-All 4 tests should pass.
+Expected: all 4 tests pass (2 token bucket + 2 sliding window).
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Commit**
 
 ```bash
-git add internal/algorithms/token_bucket.go internal/algorithms/token_bucket_test.go
-git commit -m "feat: implement token bucket algorithm with Lua"
+git add internal/algorithms/sliding_window.go internal/algorithms/sliding_window_test.go
+git commit -m "feat: implement sliding window algorithm with Lua"
 ```
 
 ---

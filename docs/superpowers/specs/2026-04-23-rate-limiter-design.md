@@ -3,7 +3,7 @@
 **Project:** go_rate_limiter  
 **Author:** Shankha Shuvro Sinha  
 **Date:** 2026-04-23  
-**Goal:** Production-grade distributed rate limiter in Go, targeting FAANG-level Senior Backend Engineer resume
+**Goal:** Production-grade distributed rate limiter in Go
 
 ---
 
@@ -195,13 +195,15 @@ If Redis goes down:
 | 3 | Project folder structure + Go modules | packages, `internal/`, `go.mod` |
 | 4 | Redis connection via Docker | external packages, interfaces |
 | 5 | Rate limiter interface | Go interfaces |
-| 6 | Sliding window algorithm + Lua script | Redis atomicity |
-| 7 | Token bucket algorithm + Lua script | building on the interface |
-| 8 | All 4 REST endpoints wired up | request/response patterns |
+| 6 | **Token bucket algorithm + Lua script** | Redis atomicity, hashes |
+| 7 | All 4 REST endpoints wired up (token bucket only) | request/response patterns, E2E flow |
+| 8 | **Sliding window algorithm + Lua script** | Redis sorted sets |
 | 9 | Importable middleware (`pkg/`) | Go package design |
 | 10 | Prometheus metrics (`/metrics`) | instrumentation |
 | 11 | Dockerfile + docker-compose | containerizing Go apps |
 | 12 | Benchmark test | Go benchmarks, real numbers |
+
+> **Note:** Token bucket is implemented first (Phase 6) to get a working E2E flow before adding the second algorithm.
 
 ---
 
